@@ -1,6 +1,5 @@
 package com.example.data.network
 
-import android.net.Uri
 import com.example.data.model.AnalyzedMediaResult
 import com.example.data.model.MediaStreamOption
 import com.example.util.Formatters
@@ -9,6 +8,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import java.net.URI
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
@@ -37,53 +37,71 @@ object MediaAnalyzer {
     private val ATTR_TYPE_REGEX = Regex("""type=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val ATTR_LABEL_REGEX = Regex("""(?:label|title)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val ATTR_SIZE_REGEX = Regex("""size=["']?(\d{3,4})["']?""", RegexOption.IGNORE_CASE)
-    private val JSON_CONTENT_URL_REGEX = Regex(
-        """"contentUrl"\s*:\s*"(https?:[^"]+?\.(?:mp4|webm|m3u8|mov|mp3|m4a)[^"]*)"""",
+
+    // Layout-independent generic JSON field patterns (do not rely on CSS classes or fixed DOM trees)
+    private val JSON_MEDIA_KEY_REGEX = Regex(
+        """"(?:contentUrl|playAddr|downloadAddr|video_url|videoUrl|hd_src|hd_src_no_ratelimit|sd_src|sd_src_no_ratelimit|browser_native_hd_url|browser_native_sd_url|playable_url|playable_url_quality_hd|playbackUrl|fallback_url|media_url|mp4)"\s*:\s*"(https?(?:\\/|/)[^"]+)"""",
         RegexOption.IGNORE_CASE
     )
     private val DIRECT_MEDIA_IN_TEXT_REGEX = Regex(
-        """https?:\\/\\/[^\s"'<>\\]+?\.(?:mp4|webm|m3u8|mov|mp3|m4a)(?:\?[^\s"'<>\\]*)?|https?://[^\s"'<>]+?\.(?:mp4|webm|m3u8|mov|mp3|m4a)(?:\?[^\s"'<>]*)?""",
+        """https?(?::\\\/\\\/|://)[^\s"'<>\\]+?(?:\.(?:mp4|webm|m3u8|mov|mp3|m4a)|/video/tos/|mime_type=video_mp4)[^\s"'<>\\]*""",
         RegexOption.IGNORE_CASE
     )
 
     suspend fun analyze(rawUrl: String): AnalyzedMediaResult = withContext(Dispatchers.IO) {
-        val url = Formatters.extractFirstUrl(rawUrl) ?: rawUrl.trim()
-        require(Formatters.isValidHttpUrl(url)) { "Please enter a valid http/https URL" }
+        val initialUrl = Formatters.extractFirstUrl(rawUrl) ?: rawUrl.trim()
+        require(Formatters.isValidHttpUrl(initialUrl)) { "Please enter a valid http/https URL" }
 
-        val platform = Formatters.detectPlatform(url)
+        val initialPlatform = Formatters.detectPlatform(initialUrl)
+        if (initialPlatform == "YouTube") {
+            return@withContext AnalyzedMediaResult(
+                sourceUrl = initialUrl,
+                title = "YouTube Video",
+                platform = initialPlatform,
+                options = emptyList(),
+                note = "YouTube encrypts video streams and restricts direct downloading under its Terms of Service. You can still browse and watch normally inside PulseDL, or download direct MP4/HLS and public web videos."
+            )
+        }
+
+        // Unwrap short redirect links (e.g. vt.tiktok.com, vm.tiktok.com, fb.watch, dai.ly, redd.it)
+        val url = resolveFinalUrl(initialUrl)
+        val platform = Formatters.detectPlatform(url).let {
+            if (it == "Direct Web" && initialPlatform != "Direct Web") initialPlatform else it
+        }
         if (platform == "YouTube") {
             return@withContext AnalyzedMediaResult(
                 sourceUrl = url,
                 title = "YouTube Video",
                 platform = platform,
                 options = emptyList(),
-                note = "YouTube encrypts video streams and restricts direct downloading under its Terms of Service and Google Play policy. Use YouTube's offline button, or open open-media platforms like Pexels, Archive, Wikimedia, or direct MP4/HLS links in PulseDL."
+                note = "YouTube encrypts video streams and restricts direct downloading under its Terms of Service."
             )
         }
 
-        // Probe headers first
+        // Strategy 1: Direct media / HLS stream probing
         val headInfo = probeHeader(url)
         val contentType = headInfo.contentType.lowercase(Locale.ROOT)
-        val isDirectHls = url.contains(".m3u8", ignoreCase = true) ||
+        val cleanPath = url.substringBefore('?').lowercase(Locale.ROOT)
+        val isDirectHls = cleanPath.endsWith(".m3u8") ||
+            url.contains(".m3u8?", ignoreCase = true) ||
             contentType.contains("mpegurl") ||
             contentType.contains("x-mpegurl")
         val isDirectMedia = contentType.startsWith("video/") ||
             contentType.startsWith("audio/") ||
-            url.substringBefore('?').lowercase(Locale.ROOT).let { path ->
-                path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mkv") ||
-                    path.endsWith(".mov") || path.endsWith(".mp3") || path.endsWith(".m4a") ||
-                    path.endsWith(".wav") || path.endsWith(".ogg")
-            }
+            cleanPath.endsWith(".mp4") || cleanPath.endsWith(".webm") || cleanPath.endsWith(".mkv") ||
+            cleanPath.endsWith(".mov") || cleanPath.endsWith(".mp3") || cleanPath.endsWith(".m4a") ||
+            cleanPath.endsWith(".wav") || cleanPath.endsWith(".ogg")
 
         if (isDirectHls) {
-            return@withContext parseHlsPlaylist(url, platform, referer = null)
+            return@withContext parseHlsPlaylist(url, platform, referer = null).also {
+                StrategyMemory.recordSuccess(url, ExtractionStrategy.DIRECT_MEDIA)
+            }
         }
 
         if (isDirectMedia) {
             val isAudio = contentType.startsWith("audio/") ||
-                url.substringBefore('?').lowercase(Locale.ROOT).let {
-                    it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".wav") || it.endsWith(".ogg")
-                }
+                cleanPath.endsWith(".mp3") || cleanPath.endsWith(".m4a") ||
+                cleanPath.endsWith(".wav") || cleanPath.endsWith(".ogg")
             val ext = Formatters.guessExtension(url, contentType, false).uppercase(Locale.ROOT)
             val guessedTitle = guessTitleFromUrl(url)
             val option = MediaStreamOption(
@@ -98,17 +116,18 @@ object MediaAnalyzer {
                 isAudioOnly = isAudio,
                 supportsRange = headInfo.supportsRange
             )
+            StrategyMemory.recordSuccess(url, ExtractionStrategy.DIRECT_MEDIA)
             return@withContext AnalyzedMediaResult(
                 sourceUrl = url,
                 title = guessedTitle,
                 platform = platform,
                 options = listOf(option),
-                note = if (headInfo.supportsRange) "Multi-thread Range acceleration supported" else "Single-stream direct download"
+                note = if (headInfo.supportsRange) "Multi-stream acceleration supported" else "Direct download ready"
             )
         }
 
-        // Otherwise fetch HTML and extract video/audio tags, OpenGraph, JSON-LD, and embedded media links
-        val html = fetchHtml(url)
+        // Strategy 2: Layout-independent HTML + OpenGraph + generic JSON/script scanner
+        val html = runCatching { fetchHtml(url) }.getOrDefault("")
         val title = OG_TITLE_REGEX.find(html)?.groupValues?.get(1)?.decodeHtmlEntities()
             ?: HTML_TITLE_REGEX.find(html)?.groupValues?.get(1)?.decodeHtmlEntities()
             ?: guessTitleFromUrl(url)
@@ -118,20 +137,24 @@ object MediaAnalyzer {
         val candidates = linkedMapOf<String, RawCandidate>()
 
         fun addCandidate(raw: String, labelHint: String = "", mimeHint: String = "") {
-            val cleaned = raw
-                .replace("\\/", "/")
-                .replace("\\u0026", "&")
-                .replace("&amp;", "&")
-                .trim()
+            val cleaned = cleanEmbeddedUrl(raw)
             if (cleaned.isBlank() || cleaned.startsWith("blob:") || cleaned.startsWith("data:")) return
             val resolved = resolveUrl(url, cleaned) ?: return
             if (!Formatters.isValidHttpUrl(resolved)) return
+            val lower = resolved.lowercase(Locale.ROOT)
+            val pathPart = resolved.substringBefore('?').lowercase(Locale.ROOT)
+            if (pathPart.endsWith(".jpg") || pathPart.endsWith(".jpeg") || pathPart.endsWith(".png") ||
+                pathPart.endsWith(".webp") || pathPart.endsWith(".gif") || pathPart.endsWith(".svg") ||
+                pathPart.endsWith(".ts") || pathPart.endsWith(".m4s") ||
+                lower.contains("googlevideo.com") || lower.contains("doubleclick") ||
+                lower.contains("googlesyndication")
+            ) return
             if (!candidates.containsKey(resolved)) {
                 candidates[resolved] = RawCandidate(resolved, labelHint, mimeHint)
             }
         }
 
-        // 1. HTML <video> / <source> tags
+        // 2a. HTML <video> / <source> tags
         SOURCE_TAG_REGEX.findAll(html).forEach { match ->
             val tag = match.value
             val src = ATTR_SRC_REGEX.find(tag)?.groupValues?.get(1) ?: return@forEach
@@ -142,26 +165,35 @@ object MediaAnalyzer {
             addCandidate(src, label, type)
         }
 
-        // 2. OpenGraph / Twitter meta video tags
+        // 2b. OpenGraph / Twitter meta video tags
         OG_VIDEO_REGEX.findAll(html).forEach { addCandidate(it.groupValues[1], "OG HD") }
         OG_VIDEO_ALT_REGEX.findAll(html).forEach { addCandidate(it.groupValues[1], "OG HD") }
 
-        // 3. JSON-LD contentUrl
-        JSON_CONTENT_URL_REGEX.findAll(html).forEach { addCandidate(it.groupValues[1], "HD") }
+        // 2c. Generic layout-independent JSON key scanner
+        JSON_MEDIA_KEY_REGEX.findAll(html).take(16).forEach { match ->
+            val keyMatch = match.value.lowercase(Locale.ROOT)
+            val hint = when {
+                keyMatch.contains("hd") -> "HD"
+                keyMatch.contains("sd") -> "SD"
+                else -> ""
+            }
+            addCandidate(match.groupValues[1], hint)
+        }
 
-        // 4. Direct media URLs embedded in scripts/markup
-        DIRECT_MEDIA_IN_TEXT_REGEX.findAll(html).take(12).forEach {
+        // 2d. Direct media / CDN patterns inside inline scripts
+        DIRECT_MEDIA_IN_TEXT_REGEX.findAll(html).take(14).forEach {
             addCandidate(it.value)
         }
 
         if (candidates.isEmpty()) {
+            StrategyMemory.recordFailure(url, ExtractionStrategy.META_JSON)
             return@withContext AnalyzedMediaResult(
                 sourceUrl = url,
                 title = title,
                 platform = platform,
                 thumbnailUrl = thumbnail,
                 options = emptyList(),
-                note = "This page loads video dynamically via JavaScript. Open it in the Browser Sniffer tab and press play to capture every resolution."
+                note = "Checking dynamic streams in background…"
             )
         }
 
@@ -174,10 +206,17 @@ object MediaAnalyzer {
                         hlsResult?.options ?: emptyList()
                     } else {
                         val p = probeHeader(cand.url, referer = url)
+                        val ctLower = p.contentType.lowercase(Locale.ROOT)
+                        // Reject HTML/image false positives returned by generic script scans
+                        if (ctLower.startsWith("text/html") || ctLower.startsWith("image/")) {
+                            return@async emptyList()
+                        }
                         val mime = p.contentType.ifBlank { cand.mimeHint }
                             .substringBefore(';').trim()
                             .ifBlank { if (lower.contains(".mp3") || lower.contains(".m4a")) "audio/mpeg" else "video/mp4" }
-                        val isAudio = mime.startsWith("audio/") || lower.substringBefore('?').endsWith(".mp3") || lower.substringBefore('?').endsWith(".m4a")
+                        val isAudio = mime.startsWith("audio/") ||
+                            lower.substringBefore('?').endsWith(".mp3") ||
+                            lower.substringBefore('?').endsWith(".m4a")
                         val ext = Formatters.guessExtension(cand.url, mime, false).uppercase(Locale.ROOT)
                         val quality = inferQualityLabel(cand.url, cand.labelHint, isAudio)
                         listOf(
@@ -208,6 +247,12 @@ object MediaAnalyzer {
                     .thenByDescending { it.sizeBytes }
             )
 
+        if (sortedOptions.isNotEmpty()) {
+            StrategyMemory.recordSuccess(url, ExtractionStrategy.META_JSON)
+        } else {
+            StrategyMemory.recordFailure(url, ExtractionStrategy.META_JSON)
+        }
+
         AnalyzedMediaResult(
             sourceUrl = url,
             title = title,
@@ -217,9 +262,100 @@ object MediaAnalyzer {
             note = if (sortedOptions.isNotEmpty()) {
                 "Found ${sortedOptions.size} downloadable stream${if (sortedOptions.size == 1) "" else "s"}"
             } else {
-                "Open in Browser Sniffer to capture dynamic streams."
+                "Open in PulseDL Browser and play the video to save it."
             }
         )
+    }
+
+    /**
+     * Probes a stream URL captured dynamically by WebView (Browser or Share Popup)
+     * and converts it into a validated MediaStreamOption with real size/MIME metadata.
+     */
+    suspend fun buildOptionFromUrl(
+        url: String,
+        mimeHint: String,
+        labelHint: String,
+        referer: String?,
+        isHlsHint: Boolean
+    ): MediaStreamOption? = withContext(Dispatchers.IO) {
+        if (!Formatters.isValidHttpUrl(url)) return@withContext null
+        val lower = url.lowercase(Locale.ROOT)
+        if (lower.contains("googlevideo.com")) return@withContext null
+
+        if (isHlsHint || lower.contains(".m3u8")) {
+            val hls = runCatching { parseHlsPlaylist(url, Formatters.detectPlatform(url), referer) }.getOrNull()
+            return@withContext hls?.options?.firstOrNull()
+        }
+
+        val probe = probeHeader(url, referer = referer)
+        val ctLower = probe.contentType.lowercase(Locale.ROOT)
+        if (ctLower.startsWith("text/html") || ctLower.startsWith("image/")) return@withContext null
+
+        val mime = probe.contentType.ifBlank { mimeHint }
+            .substringBefore(';').trim()
+            .ifBlank { if (lower.contains(".mp3") || lower.contains(".m4a")) "audio/mpeg" else "video/mp4" }
+        val isAudio = mime.startsWith("audio/") ||
+            lower.substringBefore('?').endsWith(".mp3") ||
+            lower.substringBefore('?').endsWith(".m4a")
+        val ext = Formatters.guessExtension(url, mime, false).uppercase(Locale.ROOT)
+        val quality = inferQualityLabel(url, labelHint, isAudio)
+
+        MediaStreamOption(
+            id = UUID.randomUUID().toString(),
+            url = url,
+            qualityLabel = quality.first,
+            resolution = quality.second,
+            format = ext,
+            mimeType = mime,
+            sizeBytes = probe.contentLength,
+            isHls = false,
+            isAudioOnly = isAudio,
+            supportsRange = probe.supportsRange,
+            referer = referer
+        )
+    }
+
+    /** Unwraps short redirect links (vt.tiktok.com, vm.tiktok.com, fb.watch, dai.ly, etc.). */
+    suspend fun resolveFinalUrl(url: String): String = withContext(Dispatchers.IO) {
+        runCatching {
+            NetworkClient.client.newCall(
+                NetworkClient.requestBuilder(url).head().build()
+            ).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                if (Formatters.isValidHttpUrl(finalUrl)) return@withContext finalUrl
+            }
+        }
+        runCatching {
+            NetworkClient.client.newCall(
+                NetworkClient.requestBuilder(url).header("Range", "bytes=0-0").get().build()
+            ).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                if (Formatters.isValidHttpUrl(finalUrl)) return@withContext finalUrl
+            }
+        }
+        url
+    }
+
+    internal fun extractMediaUrlsFromHtml(html: String): List<String> {
+        val out = linkedSetOf<String>()
+        SOURCE_TAG_REGEX.findAll(html).forEach { match ->
+            ATTR_SRC_REGEX.find(match.value)?.groupValues?.get(1)?.let { out.add(cleanEmbeddedUrl(it)) }
+        }
+        OG_VIDEO_REGEX.findAll(html).forEach { out.add(cleanEmbeddedUrl(it.groupValues[1])) }
+        OG_VIDEO_ALT_REGEX.findAll(html).forEach { out.add(cleanEmbeddedUrl(it.groupValues[1])) }
+        JSON_MEDIA_KEY_REGEX.findAll(html).forEach { out.add(cleanEmbeddedUrl(it.groupValues[1])) }
+        DIRECT_MEDIA_IN_TEXT_REGEX.findAll(html).forEach { out.add(cleanEmbeddedUrl(it.value)) }
+        return out.filter { Formatters.isValidHttpUrl(it) }
+    }
+
+    private fun cleanEmbeddedUrl(raw: String): String {
+        return raw
+            .replace("\\/", "/")
+            .replace("\\u002F", "/", ignoreCase = true)
+            .replace("\\u0026", "&", ignoreCase = true)
+            .replace("\\u003D", "=", ignoreCase = true)
+            .replace("&amp;", "&")
+            .trim()
     }
 
     private fun parseHlsPlaylist(url: String, platform: String, referer: String?): AnalyzedMediaResult {
@@ -294,7 +430,7 @@ object MediaAnalyzer {
             title = title,
             platform = platform,
             options = options.sortedByDescending { resolutionRank(it.qualityLabel + " " + it.resolution) }.distinctBy { it.url },
-            note = "Adaptive HLS playlist with parallel segment turbo download"
+            note = "Adaptive HLS playlist with automatic parallel acceleration"
         )
     }
 
@@ -305,7 +441,7 @@ object MediaAnalyzer {
                 .build()
         ).execute().use { resp ->
             val body = resp.body?.string() ?: ""
-            body.take(512 * 1024)
+            body.take(768 * 1024)
         }
     }
 
@@ -351,7 +487,8 @@ object MediaAnalyzer {
     }
 
     private fun guessTitleFromUrl(url: String): String {
-        val seg = runCatching { Uri.parse(url).lastPathSegment ?: "" }.getOrDefault("")
+        val path = runCatching { URI(url.trim()).path ?: "" }.getOrDefault("")
+        val seg = path.substringAfterLast('/', "")
         val base = seg.substringBeforeLast('.', seg)
             .replace(Regex("""[_-]+"""), " ")
             .trim()
@@ -365,11 +502,11 @@ object MediaAnalyzer {
             text.contains("2160") || text.contains("4k") || text.contains("uhd") -> "4K Ultra HD" to "2160p"
             text.contains("1440") || text.contains("2k") -> "1440p 2K" to "1440p"
             text.contains("1080") || text.contains("fhd") -> "1080p Full HD" to "1080p"
-            text.contains("720") || text.contains("_hd") || text.contains("hd.") -> "720p HD" to "720p"
+            text.contains("720") || text.contains("_hd") || text.contains("hd.") || text == "hd" -> "720p HD" to "720p"
             text.contains("480") -> "480p SD" to "480p"
             text.contains("360") -> "360p Fast" to "360p"
             text.contains("240") -> "240p Lite" to "240p"
-            hint.isNotBlank() -> hint to "Video"
+            hint.isNotBlank() && hint != "HD Video" -> hint to "Video"
             else -> "Original HD" to "Source"
         }
     }

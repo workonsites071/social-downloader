@@ -6,6 +6,7 @@ import com.example.data.download.TurboDownloadEngine
 import com.example.data.local.DownloadRepository
 import com.example.data.local.PulseDatabase
 import com.example.data.local.SettingsRepository
+import com.example.data.network.StrategyMemory
 
 class PulseDLApp : Application() {
     lateinit var database: PulseDatabase
@@ -19,6 +20,7 @@ class PulseDLApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        StrategyMemory.init(this)
         database = PulseDatabase.getInstance(this)
         downloadRepository = DownloadRepository(database.downloadDao())
         settingsRepository = SettingsRepository(this)

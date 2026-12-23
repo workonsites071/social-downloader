@@ -1,10 +1,18 @@
 package com.example
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -73,16 +81,29 @@ import com.example.data.local.DownloadEntity
 import com.example.data.model.AnalyzedMediaResult
 import com.example.data.model.DownloadStatus
 import com.example.data.model.MediaStreamOption
+import com.example.data.model.SniffedMediaItem
+import com.example.data.network.ExtractionStrategy
 import com.example.data.network.MediaAnalyzer
+import com.example.data.network.StrategyMemory
+import com.example.ui.components.WebMediaCapture
 import com.example.ui.theme.PulseAmber
 import com.example.ui.theme.PulseDLTheme
 import com.example.ui.theme.PulseEmerald
 import com.example.ui.theme.PulseRose
 import com.example.util.Formatters
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 class SharePopupActivity : ComponentActivity() {
+    private var hiddenWebView: WebView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -101,6 +122,7 @@ class SharePopupActivity : ComponentActivity() {
 
         setContent {
             var isAnalyzing by remember { mutableStateOf(true) }
+            var statusText by remember { mutableStateOf("Finding available resolutions…") }
             var errorMsg by remember { mutableStateOf<String?>(null) }
             var result by remember { mutableStateOf<AnalyzedMediaResult?>(null) }
             var darkMode by remember { mutableStateOf(true) }
@@ -127,7 +149,48 @@ class SharePopupActivity : ComponentActivity() {
                 if (settings != null) {
                     darkMode = settings.darkMode
                 }
-                runCatching { MediaAnalyzer.analyze(extractedUrl) }
+
+                val platformGuess = Formatters.detectPlatform(extractedUrl)
+                val finalResult = runCatching {
+                    // Step 1: Fast direct / redirect / generic JSON & meta analysis
+                    val primary = MediaAnalyzer.analyze(extractedUrl)
+
+                    // Step 2: 100% On-Device hidden WebView capture for JS-loaded pages (non-YouTube)
+                    if (primary.options.isEmpty() && primary.platform != "YouTube" && platformGuess != "YouTube") {
+                        statusText = "Detecting video stream…"
+                        val targetUrl = primary.sourceUrl.ifBlank { extractedUrl }
+                        val captured = captureStreamsWithHiddenWebView(
+                            targetUrl = targetUrl,
+                            fallbackTitle = primary.title,
+                            timeoutMs = 10_000L
+                        )
+                        if (captured.isNotEmpty()) {
+                            statusText = "Checking video quality…"
+                            val validatedOptions = validateCapturedStreams(captured)
+                            if (validatedOptions.isNotEmpty()) {
+                                StrategyMemory.recordSuccess(targetUrl, ExtractionStrategy.HIDDEN_WEBVIEW)
+                                primary.copy(
+                                    options = validatedOptions,
+                                    note = "Ready for instant background download"
+                                )
+                            } else {
+                                StrategyMemory.recordFailure(targetUrl, ExtractionStrategy.HIDDEN_WEBVIEW)
+                                primary.copy(
+                                    note = "Could not capture a direct stream automatically. Open in PulseDL Browser and tap play."
+                                )
+                            }
+                        } else {
+                            StrategyMemory.recordFailure(targetUrl, ExtractionStrategy.HIDDEN_WEBVIEW)
+                            primary.copy(
+                                note = "This post may need login or manual play. Open in PulseDL Browser to watch and download."
+                            )
+                        }
+                    } else {
+                        primary
+                    }
+                }
+
+                finalResult
                     .onSuccess { analyzed ->
                         result = analyzed
                         isAnalyzing = false
@@ -152,6 +215,7 @@ class SharePopupActivity : ComponentActivity() {
                 SharePopupContent(
                     sourceUrl = extractedUrl,
                     isAnalyzing = isAnalyzing,
+                    statusText = statusText,
                     errorMsg = errorMsg,
                     result = result,
                     onDismiss = { finish() },
@@ -169,6 +233,156 @@ class SharePopupActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        destroyHiddenWebView()
+        super.onDestroy()
+    }
+
+    private fun destroyHiddenWebView() {
+        hiddenWebView?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.removeJavascriptInterface("PulseMedia")
+                wv.loadUrl("about:blank")
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.destroy()
+            }
+        }
+        hiddenWebView = null
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun captureStreamsWithHiddenWebView(
+        targetUrl: String,
+        fallbackTitle: String,
+        timeoutMs: Long
+    ): List<SniffedMediaItem> = suspendCancellableCoroutine { cont ->
+        val found = ConcurrentHashMap<String, SniffedMediaItem>()
+        val finished = AtomicBoolean(false)
+        var capturedTitle = fallbackTitle
+        var graceScheduled = false
+
+        var timeoutRunnable: Runnable? = null
+        var graceRunnable: Runnable? = null
+
+        fun completeNow() {
+            if (finished.compareAndSet(false, true)) {
+                runOnUiThread {
+                    timeoutRunnable?.let { hiddenWebView?.removeCallbacks(it) }
+                    graceRunnable?.let { hiddenWebView?.removeCallbacks(it) }
+                    destroyHiddenWebView()
+                    if (cont.isActive) {
+                        cont.resume(found.values.toList())
+                    }
+                }
+            }
+        }
+
+        val timeoutTask = Runnable { completeNow() }.also { timeoutRunnable = it }
+        val graceTask = Runnable { completeNow() }.also { graceRunnable = it }
+
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !cont.isActive) {
+                completeNow()
+                return@runOnUiThread
+            }
+            val wv = WebView(this)
+            hiddenWebView = wv
+            wv.alpha = 0f
+            wv.isClickable = false
+            wv.isFocusable = false
+            runCatching {
+                val root = window.decorView as? android.view.ViewGroup
+                root?.addView(wv, android.view.ViewGroup.LayoutParams(1, 1))
+            }
+            WebMediaCapture.configurePlaybackWebView(wv, muteMedia = true)
+
+            fun recordStream(item: SniffedMediaItem) {
+                if (found.putIfAbsent(item.url, item) == null && !graceScheduled) {
+                    graceScheduled = true
+                    // Give 1.4s extra so multiple resolutions (HD/SD/Audio) can be captured too
+                    wv.postDelayed(graceTask, 1400L)
+                }
+            }
+
+            wv.addJavascriptInterface(
+                HiddenCaptureBridge { url, mime ->
+                    WebMediaCapture.inspectAndReportMediaUrl(
+                        url = url,
+                        mimeHint = mime,
+                        pageTitle = capturedTitle,
+                        referer = targetUrl,
+                        onFound = ::recordStream
+                    )
+                },
+                "PulseMedia"
+            )
+            wv.webChromeClient = object : WebChromeClient() {
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) capturedTitle = title
+                }
+            }
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase() ?: return false
+                    return scheme != "http" && scheme != "https"
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    view?.evaluateJavascript(WebMediaCapture.buildMediaObserverJs(muteAutoPlay = true), null)
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString()
+                    if (!reqUrl.isNullOrBlank()) {
+                        val accept = request.requestHeaders["Accept"] ?: ""
+                        WebMediaCapture.inspectAndReportMediaUrl(
+                            url = reqUrl,
+                            mimeHint = accept,
+                            pageTitle = capturedTitle,
+                            referer = targetUrl,
+                            onFound = ::recordStream
+                        )
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+            }
+
+            wv.postDelayed(timeoutTask, timeoutMs)
+            wv.loadUrl(targetUrl)
+
+            cont.invokeOnCancellation {
+                wv.removeCallbacks(timeoutTask)
+                wv.removeCallbacks(graceTask)
+                runOnUiThread { destroyHiddenWebView() }
+            }
+        }
+    }
+
+    private suspend fun validateCapturedStreams(items: List<SniffedMediaItem>): List<MediaStreamOption> = coroutineScope {
+        val options = items.take(8).map { item ->
+            async {
+                MediaAnalyzer.buildOptionFromUrl(
+                    url = item.url,
+                    mimeHint = item.mimeType,
+                    labelHint = item.qualityHint,
+                    referer = item.referer,
+                    isHlsHint = item.isHls
+                )
+            }
+        }.awaitAll().filterNotNull()
+
+        delay(10)
+        options.distinctBy { it.url }
+            .sortedWith(
+                compareBy<MediaStreamOption> { it.isAudioOnly }
+                    .thenByDescending { it.sizeBytes }
+            )
     }
 
     private fun pickPreferred(options: List<MediaStreamOption>, pref: String): MediaStreamOption {
@@ -222,10 +436,20 @@ class SharePopupActivity : ComponentActivity() {
     }
 }
 
+private class HiddenCaptureBridge(private val onMedia: (url: String, mime: String) -> Unit) {
+    @JavascriptInterface
+    fun onVideoDetected(url: String?, mime: String?) {
+        if (!url.isNullOrBlank()) {
+            onMedia(url, mime ?: "")
+        }
+    }
+}
+
 @Composable
 private fun SharePopupContent(
     sourceUrl: String,
     isAnalyzing: Boolean,
+    statusText: String,
     errorMsg: String?,
     result: AnalyzedMediaResult?,
     onDismiss: () -> Unit,
@@ -338,7 +562,7 @@ private fun SharePopupContent(
                             )
                             Spacer(Modifier.width(12.dp))
                             Text(
-                                text = "Finding available resolutions…",
+                                text = statusText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -377,7 +601,7 @@ private fun SharePopupContent(
 
                     result != null && result.options.isEmpty() -> {
                         Text(
-                            text = result.note ?: "Open in PulseDL Browser and press play to sniff streams.",
+                            text = result.note ?: "Open in PulseDL Browser and play the video to save it.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

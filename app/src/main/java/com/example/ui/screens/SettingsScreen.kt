@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -60,7 +61,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -214,27 +217,24 @@ private fun SettingsMenuRoot(
                     .testTag("developer_card_jawad_ahmad")
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
+                    Image(
+                        painter = painterResource(id = R.drawable.img_jawad_logo),
+                        contentDescription = "Jawad Ahmad creator logo",
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(50.dp)
+                            .size(54.dp)
                             .clip(CircleShape)
-                            .background(
+                            .border(
+                                1.5.dp,
                                 Brush.linearGradient(
                                     listOf(
-                                        MaterialTheme.colorScheme.primary,
-                                        MaterialTheme.colorScheme.secondary
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
+                                        PulseAmber.copy(alpha = 0.75f)
                                     )
-                                )
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "JA",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color(0xFF001B29),
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                                ),
+                                CircleShape
+                            )
+                    )
                     Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -759,7 +759,7 @@ private fun AboutSubPage() {
             Text("Platform Compatibility", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Supports direct MP4, WebM, MOV, MP3, M4A, adaptive HLS (.m3u8), open-media portals (Pexels, Archive, Vimeo, Wikimedia), and non-DRM streams sniffed in the built-in Browser. Encrypted or DRM-protected platforms like YouTube are not bypassed.",
+                "Supports direct MP4, WebM, MOV, MP3, M4A, adaptive HLS (.m3u8), and non-DRM streams detected on-device via layout-independent network and browser capture (with zero external servers). Encrypted or DRM-protected platforms like YouTube are not bypassed.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
