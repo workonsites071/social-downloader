@@ -1,0 +1,6 @@
+{
+  "name": "PulseDL",
+  "description": "High-speed multi-threaded video and media downloader with background service, HLS multi-resolution support, and built-in media sniffer browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
